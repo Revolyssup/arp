@@ -24,7 +24,7 @@ type Router struct {
 	proxyService     *proxy.Service
 }
 
-func NewRouter(listener string, routerFactory *route.Factory, upstreamFactory *upstream.Factory, discoveryManager *manager.DiscoveryManager, parentLogger *logger.Logger) *Router {
+func NewRouter(listener string, upstreamFactory *upstream.Factory, discoveryManager *manager.DiscoveryManager, parentLogger *logger.Logger) *Router {
 	return &Router{
 		pathMatcher:      route.NewPathMatcher(parentLogger),
 		methodMatcher:    route.NewMethodMatcher(),

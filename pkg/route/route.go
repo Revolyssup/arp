@@ -10,12 +10,6 @@ type Route struct {
 	Upstream *upstream.Upstream
 }
 
-type Factory struct{}
-
-func NewFactory() *Factory {
-	return &Factory{}
-}
-
 func IntersectRoutes(r1, r2 []*Route) []*Route {
 	if len(r1) == 0 {
 		return r2

@@ -15,7 +15,6 @@ import (
 	"github.com/Revolyssup/arp/pkg/eventbus"
 	"github.com/Revolyssup/arp/pkg/listener"
 	"github.com/Revolyssup/arp/pkg/logger"
-	"github.com/Revolyssup/arp/pkg/route"
 	"github.com/Revolyssup/arp/pkg/upstream"
 	"github.com/Revolyssup/arp/pkg/utils"
 	"github.com/Revolyssup/arp/pkg/watcher"
@@ -100,12 +99,11 @@ func (a *ARP) init(ctx context.Context) error {
 		return fmt.Errorf("failed to initialize discovery manager: %w", err)
 	}
 	discoveryManager.InitDiscovery(ctx, a.config.DiscoveryConfigs)
-	routeFactory := route.NewFactory()
 	upstreamFactory := upstream.NewFactory()
 
 	a.listeners = make(map[string]*listener.Listener)
 	for _, lc := range a.config.Listeners {
-		l := listener.NewListener(lc, discoveryManager, configBus, routeFactory, upstreamFactory, a.log.WithComponent("listener_"+lc.Name))
+		l := listener.NewListener(lc, discoveryManager, configBus, upstreamFactory, a.log.WithComponent("listener_"+lc.Name))
 		a.listeners[lc.Name] = l
 	}
 

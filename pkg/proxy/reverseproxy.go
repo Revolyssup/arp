@@ -2,13 +2,16 @@ package proxy
 
 import (
 	"bufio"
+	"errors"
 	"fmt"
 	"io"
 	"net"
 	"net/http"
 	"net/url"
+	"os"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/Revolyssup/arp/pkg/logger"
 	"github.com/Revolyssup/arp/pkg/utils"
@@ -18,8 +21,9 @@ const bufferSize = 32 * 1024
 
 // Service holds resources shared across multiple reverse proxy instances
 type Service struct {
-	buf *utils.Pool[[]byte]
-	log *logger.Logger
+	buf      *utils.Pool[[]byte]
+	log      *logger.Logger
+	connPool *connPool
 }
 
 func NewService(log *logger.Logger) *Service {
@@ -27,43 +31,70 @@ func NewService(log *logger.Logger) *Service {
 		buf: utils.NewPool(func() []byte {
 			return make([]byte, bufferSize)
 		}),
-		log: log.WithComponent("proxy_service"),
+		connPool: newconnPool(log.WithComponent("connection_pooling")),
+		log:      log.WithComponent("proxy_service"),
 	}
 }
 
+//host:port
+type Host string
 type UpgradeHandler func(http.ResponseWriter, *http.Request, net.Conn, *http.Response)
 
 type connPool struct {
-	target *url.URL
-	pool   *utils.Pool[net.Conn]
+	mx     sync.Mutex
+	pool   map[Host][]net.Conn
 	logger *logger.Logger
 }
 
-func newconnPool(target *url.URL, logger *logger.Logger) *connPool {
+func isConnectionAlive(con net.Conn) bool {
+	con.SetReadDeadline(time.Now().Add(time.Millisecond))
+	oneByte := make([]byte, 1)
+	_, err := con.Read(oneByte)
+	if errors.Is(err, os.ErrDeadlineExceeded) { // timeout means connection is alive and idle
+		con.SetReadDeadline(time.Time{}) // reset deadline after probe
+		return true
+	}
+	return false
+}
+func newConnection(host string) (*net.Conn, error) {
+	conn, err := net.Dial("tcp", string(host))
+	if err != nil {
+		return nil, err
+	}
+	return &conn, nil
+}
+
+func (c *connPool) Get(host Host) (*net.Conn, error) {
+	c.mx.Lock()
+	if conn := c.pool[host]; len(conn) != 0 {
+		con := conn[0]
+		if len(conn) == 1 {
+			c.pool[host] = []net.Conn{}
+		} else {
+			c.pool[host] = c.pool[host][1:]
+		}
+		if isConnectionAlive(con) {
+			c.mx.Unlock()
+			return &con, nil
+		}
+		con.Close()
+		c.mx.Unlock()
+		return newConnection(string(host))
+	}
+	c.mx.Unlock()
+	return newConnection(string(host))
+}
+
+func (c *connPool) Put(host Host, conn net.Conn) {
+	c.mx.Lock()
+	defer c.mx.Unlock()
+	c.pool[host] = append(c.pool[host], conn)
+}
+func newconnPool(logger *logger.Logger) *connPool {
 	return &connPool{
-		target: target,
-		pool: utils.NewPool(func() net.Conn {
-			conn, err := net.Dial("tcp", target.Host)
-			if err != nil {
-				logger.Errorf("Failed to create connection to %s: %v", target.Host, err)
-				return nil
-			}
-			return conn
-		}),
+		pool:   map[Host][]net.Conn{},
 		logger: logger.WithComponent("conn_pool"),
 	}
-}
-
-func (p *connPool) Get() (net.Conn, error) {
-	conn := p.pool.Get()
-	if conn == nil {
-		return nil, fmt.Errorf("failed to create connection to %s", p.target.Host)
-	}
-	return conn, nil
-}
-
-func (p *connPool) Put(conn net.Conn) {
-	p.pool.Put(conn)
 }
 
 type ReverseProxy struct {
@@ -77,7 +108,7 @@ func NewReverseProxy(logger *logger.Logger, service *Service, targetURL *url.URL
 	return &ReverseProxy{
 		logger:    logger.WithComponent("reverse_proxy"),
 		service:   service,
-		connPool:  newconnPool(targetURL, logger),
+		connPool:  service.connPool,
 		targetURL: targetURL,
 	}
 }
@@ -92,7 +123,8 @@ func (p *ReverseProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 // Custom round trip implementation
 func (p *ReverseProxy) roundTrip(w http.ResponseWriter, r *http.Request, upstreamReq *http.Request) {
-	conn, err := p.connPool.Get()
+	host := Host(p.targetURL.Host)
+	conn, err := p.connPool.Get(host)
 	if err != nil {
 		p.logger.Errorf("Failed to get connection from pool: %v", err)
 		http.Error(w, "Bad Gateway", http.StatusBadGateway)
@@ -105,34 +137,41 @@ func (p *ReverseProxy) roundTrip(w http.ResponseWriter, r *http.Request, upstrea
 		//TODO: fixme: removeHopHeaders unconditionally and add new for specific upgradehandler
 		removeHopHeaders(upstreamReq.Header)
 	}
-
+	connectionReusable := false
+	connectionDetails := ""
 	// we don't need to put back long lived connections like WebSocket for now.
 	if upgradeHandler == nil {
-		defer p.connPool.Put(conn)
+		defer func() {
+			if connectionReusable {
+				p.connPool.Put(host, *conn)
+			} else {
+				p.connPool.logger.Log(logger.LevelWarn, fmt.Sprintf("not reusing connection because %s", connectionDetails))
+			}
+		}()
 	}
 
-	if err := upstreamReq.Write(conn); err != nil {
+	if err := upstreamReq.Write(*conn); err != nil {
 		p.logger.Errorf("Failed to write request to connection: %v", err)
 		http.Error(w, "Bad Gateway", http.StatusBadGateway)
 		return
 	}
 
-	p.handleResponse(conn, w, r, upgradeHandler)
+	connectionReusable, connectionDetails = p.handleResponse(*conn, w, r, upgradeHandler)
 }
 
-func (p *ReverseProxy) handleResponse(conn net.Conn, w http.ResponseWriter, r *http.Request, upgradeHandler UpgradeHandler) {
+func (p *ReverseProxy) handleResponse(conn net.Conn, w http.ResponseWriter, r *http.Request, upgradeHandler UpgradeHandler) (connectionReusable bool, details string) {
 	reader := bufio.NewReader(conn)
 	resp, err := http.ReadResponse(reader, r)
 	if err != nil {
 		p.logger.Errorf("Failed to read response: %v", err)
 		http.Error(w, "Bad Gateway", http.StatusBadGateway)
-		return
+		details = err.Error()
 	}
 	defer resp.Body.Close()
 
 	if resp.StatusCode == http.StatusSwitchingProtocols && upgradeHandler != nil {
 		upgradeHandler(w, r, conn, resp)
-		return
+		details = err.Error()
 	}
 
 	for k, v := range resp.Header {
@@ -144,12 +183,23 @@ func (p *ReverseProxy) handleResponse(conn net.Conn, w http.ResponseWriter, r *h
 		//ideally instead of simple copy and flush. httputil.ChunkedWriter can be used.
 		// But for some fun reasons, I cannot use it currently.
 		// TODO: Replace this with chunked writer later.
-		p.copyAndFlush(w, resp.Body, bufferSize)
+		bodyRead := p.copyAndFlush(w, resp.Body, bufferSize)
+		if bodyRead {
+			connectionReusable = true
+		} else {
+			details = "body not read completely"
+		}
 	} else {
 		buf := p.service.buf.Get()
 		defer p.service.buf.Put(buf)
-		io.CopyBuffer(w, resp.Body, buf)
+		_, err := io.CopyBuffer(w, resp.Body, buf)
+		if err != nil {
+			details = err.Error()
+		} else {
+			connectionReusable = true
+		}
 	}
+	return !resp.Close && connectionReusable, ""
 }
 
 func (p *ReverseProxy) webSocketUpgradeHandler(w http.ResponseWriter, r *http.Request, conn net.Conn, resp *http.Response) {
@@ -207,14 +257,14 @@ func (p *ReverseProxy) webSocketUpgradeHandler(w http.ResponseWriter, r *http.Re
 	wg.Wait()
 }
 
-func (p *ReverseProxy) copyAndFlush(dst http.ResponseWriter, src io.Reader, bufferSize int) {
+func (p *ReverseProxy) copyAndFlush(dst http.ResponseWriter, src io.Reader, bufferSize int) (bodyReadCompletely bool) {
 	flusher, hasFlusher := dst.(http.Flusher)
 	buf := make([]byte, bufferSize)
 	for {
 		n, err := src.Read(buf)
 		if n > 0 {
 			if _, writeErr := dst.Write(buf[:n]); writeErr != nil {
-				break
+				return
 			}
 
 			if hasFlusher {
@@ -225,8 +275,10 @@ func (p *ReverseProxy) copyAndFlush(dst http.ResponseWriter, src io.Reader, buff
 		if err != nil {
 			if err != io.EOF {
 				p.logger.Infof("Copy error: %v", err)
+			} else {
+				bodyReadCompletely = true
 			}
-			break
+			return
 		}
 	}
 }

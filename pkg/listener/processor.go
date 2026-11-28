@@ -42,17 +42,16 @@ func (w *ListenerProcessor) Process(dynCfg config.Dynamic) {
 	for _, route := range dynCfg.Routes {
 		listenerRoutes[route.Listener] = append(listenerRoutes[route.Listener], route)
 	}
-
+	pluginMap := make(map[string]config.PluginConfig)
+	for _, plugin := range dynCfg.Plugins {
+		pluginMap[plugin.Name] = plugin
+	}
 	// Group upstreams by routes that reference them
 	upstreamMap := make(map[string]config.UpstreamConfig)
 	for _, upstream := range dynCfg.Upstreams {
 		upstreamMap[upstream.Name] = upstream
 	}
 
-	pluginMap := make(map[string]config.PluginConfig)
-	for _, plugin := range dynCfg.Plugins {
-		pluginMap[plugin.Name] = plugin
-	}
 	for listenerName, routes := range listenerRoutes {
 		upstreamConfigs := make([]config.UpstreamConfig, 0, len(upstreamMap))
 		for _, route := range routes {
