@@ -145,6 +145,7 @@ func (p *ReverseProxy) roundTrip(w http.ResponseWriter, r *http.Request, upstrea
 			if connectionReusable {
 				p.connPool.Put(host, *conn)
 			} else {
+				(*conn).Close()
 				p.connPool.logger.Log(logger.LevelWarn, fmt.Sprintf("not reusing connection because %s", connectionDetails))
 			}
 		}()
@@ -166,12 +167,13 @@ func (p *ReverseProxy) handleResponse(conn net.Conn, w http.ResponseWriter, r *h
 		p.logger.Errorf("Failed to read response: %v", err)
 		http.Error(w, "Bad Gateway", http.StatusBadGateway)
 		details = err.Error()
+		return
 	}
+
 	defer resp.Body.Close()
 
 	if resp.StatusCode == http.StatusSwitchingProtocols && upgradeHandler != nil {
 		upgradeHandler(w, r, conn, resp)
-		details = err.Error()
 	}
 
 	for k, v := range resp.Header {

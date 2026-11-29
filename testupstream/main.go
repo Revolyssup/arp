@@ -64,6 +64,11 @@ func main() {
 			}
 		}
 	})
+	http.HandleFunc("/garbage", func(w http.ResponseWriter, r *http.Request) {
+		conn, _, _ := w.(http.Hijacker).Hijack()
+		conn.Write([]byte("NOT-HTTP\r\n\r\n"))
+		conn.Close()
+	})
 	http.HandleFunc("/stream", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "text/plain")
 		w.Header().Set("Transfer-Encoding", "chunked")

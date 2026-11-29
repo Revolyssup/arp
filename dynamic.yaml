@@ -5,8 +5,14 @@ routes:
   #     - path: /headers
   #   upstream:
   #     name: backend
+  - name: garbage
+    listener: http2
+    matches:
+      - path: /garbage
+    upstream:
+      name: backend
   - name: slowheaders
-    listener: http
+    listener: http2
     matches:
       - path: /slowheaders
     upstream:
@@ -14,7 +20,7 @@ routes:
     plugins:
       - name: responsecache
   - name: stream
-    listener: http
+    listener: http2
     matches:
       - path: /stream
     upstream:
@@ -38,12 +44,12 @@ upstreams:
     nodes:
       - url: http://127.0.0.1:9090
 plugins:
-  - name: responsecache
-    type: responsecache
-    config:
-      ttl: 30
-      key: host
-      size: 2
+  # - name: responsecache
+  #   type: responsecache
+  #   config:
+  #     ttl: 30
+  #     key: host
+  #     size: 2
   - name: demo2
     type: demo
     config:
