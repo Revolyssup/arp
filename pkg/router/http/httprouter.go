@@ -104,6 +104,7 @@ func (r *Router) UpdateRoutes(routeConfigs []config.RouteConfig, upstreamConfigs
 		route := &route.Route{
 			Plugins:  pluginChain,
 			Upstream: up,
+			Timeout:  rc.Timeout,
 		}
 
 		// Add route to all matchers
@@ -180,8 +181,8 @@ func (r *Router) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 		http.Error(w, "No available upstream nodes", http.StatusServiceUnavailable)
 		return
 	}
-
+	timeout := route.Timeout
 	wrappedWriter := route.Plugins.HandleResponse(req, w)
-	proxy := proxy.NewReverseProxy(r.logger, r.proxyService, node.URL)
+	proxy := proxy.NewReverseProxy(r.logger, r.proxyService, node.URL, timeout)
 	proxy.ServeHTTP(wrappedWriter, req)
 }

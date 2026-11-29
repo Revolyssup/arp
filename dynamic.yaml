@@ -1,10 +1,4 @@
 routes:
-  # - name: route1
-  #   listener: http
-  #   matches:
-  #     - path: /headers
-  #   upstream:
-  #     name: backend
   - name: garbage
     listener: http2
     matches:
@@ -13,6 +7,7 @@ routes:
       name: backend
   - name: slowheaders
     listener: http2
+    timeout: 1
     matches:
       - path: /slowheaders
     upstream:

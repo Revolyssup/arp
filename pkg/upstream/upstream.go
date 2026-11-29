@@ -18,6 +18,7 @@ type Upstream struct {
 	// For load balancing
 	currentIndex int
 }
+
 type Node struct {
 	ServiceName string
 	URL         *url.URL

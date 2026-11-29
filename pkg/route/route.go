@@ -8,6 +8,7 @@ import (
 type Route struct {
 	Plugins  *plugin.Chain
 	Upstream *upstream.Upstream
+	Timeout  uint
 }
 
 func IntersectRoutes(r1, r2 []*Route) []*Route {

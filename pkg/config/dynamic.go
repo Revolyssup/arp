@@ -21,6 +21,7 @@ type RouteConfig struct {
 	Listener string          `yaml:"listener"`
 	Matches  []Match         `yaml:"matches"`
 	Plugins  []PluginConfig  `yaml:"plugins,omitempty"`
+	Timeout  uint            `yaml:"timeout,omitempty"`
 	Upstream *UpstreamConfig `yaml:"upstream,omitempty"`
 }
 

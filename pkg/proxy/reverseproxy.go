@@ -102,14 +102,16 @@ type ReverseProxy struct {
 	service   *Service
 	connPool  *connPool
 	targetURL *url.URL
+	timeout   uint
 }
 
-func NewReverseProxy(logger *logger.Logger, service *Service, targetURL *url.URL) *ReverseProxy {
+func NewReverseProxy(logger *logger.Logger, service *Service, targetURL *url.URL, timeout uint) *ReverseProxy {
 	return &ReverseProxy{
 		logger:    logger.WithComponent("reverse_proxy"),
 		service:   service,
 		connPool:  service.connPool,
 		targetURL: targetURL,
+		timeout:   timeout,
 	}
 }
 
@@ -138,42 +140,54 @@ func (p *ReverseProxy) roundTrip(w http.ResponseWriter, r *http.Request, upstrea
 		removeHopHeaders(upstreamReq.Header)
 	}
 	connectionReusable := false
+	connectionUpgraded := false
 	connectionDetails := ""
-	// we don't need to put back long lived connections like WebSocket for now.
-	if upgradeHandler == nil {
-		defer func() {
-			if connectionReusable {
-				p.connPool.Put(host, *conn)
-			} else {
-				(*conn).Close()
-				p.connPool.logger.Log(logger.LevelWarn, fmt.Sprintf("not reusing connection because %s", connectionDetails))
-			}
-		}()
-	}
 
 	if err := upstreamReq.Write(*conn); err != nil {
 		p.logger.Errorf("Failed to write request to connection: %v", err)
 		http.Error(w, "Bad Gateway", http.StatusBadGateway)
+		(*conn).Close()
 		return
 	}
 
-	connectionReusable, connectionDetails = p.handleResponse(*conn, w, r, upgradeHandler)
+	connectionReusable, connectionUpgraded, connectionDetails = p.handleResponse(*conn, w, r, upgradeHandler)
+	// we don't need to put back long lived connections like WebSocket for now.
+	if connectionUpgraded {
+		return
+	}
+	if connectionReusable {
+		p.connPool.Put(host, *conn)
+	} else {
+		(*conn).Close()
+		p.connPool.logger.Log(logger.LevelWarn, fmt.Sprintf("not reusing connection because %s", connectionDetails))
+	}
 }
 
-func (p *ReverseProxy) handleResponse(conn net.Conn, w http.ResponseWriter, r *http.Request, upgradeHandler UpgradeHandler) (connectionReusable bool, details string) {
+func (p *ReverseProxy) handleResponse(conn net.Conn, w http.ResponseWriter, r *http.Request, upgradeHandler UpgradeHandler) (connectionReusable bool, connectionUpgraded bool, details string) {
 	reader := bufio.NewReader(conn)
-	resp, err := http.ReadResponse(reader, r)
+	var resp *http.Response
+	var err error
+	if p.timeout != 0 {
+		conn.SetReadDeadline(time.Now().Add(time.Duration(time.Second * time.Duration(p.timeout))))
+	}
+	resp, err = http.ReadResponse(reader, r)
+	if errors.Is(err, os.ErrDeadlineExceeded) {
+		p.logger.Errorf("upstream timeout %v", err)
+		http.Error(w, "upstream timeout", http.StatusBadGateway)
+		details = "upstream timeout"
+		return
+	}
 	if err != nil {
 		p.logger.Errorf("Failed to read response: %v", err)
 		http.Error(w, "Bad Gateway", http.StatusBadGateway)
 		details = err.Error()
 		return
 	}
-
 	defer resp.Body.Close()
-
 	if resp.StatusCode == http.StatusSwitchingProtocols && upgradeHandler != nil {
 		upgradeHandler(w, r, conn, resp)
+		connectionUpgraded = true
+		return
 	}
 
 	for k, v := range resp.Header {
@@ -195,13 +209,19 @@ func (p *ReverseProxy) handleResponse(conn net.Conn, w http.ResponseWriter, r *h
 		buf := p.service.buf.Get()
 		defer p.service.buf.Put(buf)
 		_, err := io.CopyBuffer(w, resp.Body, buf)
+		if errors.Is(err, os.ErrDeadlineExceeded) {
+			p.logger.Errorf("upstream timeout %v", err)
+			http.Error(w, "upstream timeout", http.StatusBadGateway)
+			details = "upstream timeout"
+			return
+		}
 		if err != nil {
 			details = err.Error()
 		} else {
 			connectionReusable = true
 		}
 	}
-	return !resp.Close && connectionReusable, ""
+	return !resp.Close && connectionReusable, false, ""
 }
 
 func (p *ReverseProxy) webSocketUpgradeHandler(w http.ResponseWriter, r *http.Request, conn net.Conn, resp *http.Response) {
