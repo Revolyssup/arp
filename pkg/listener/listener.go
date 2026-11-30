@@ -5,6 +5,7 @@ import (
 	"crypto/tls"
 	"fmt"
 	"net/http"
+	"sync/atomic"
 
 	"github.com/Revolyssup/arp/pkg/config"
 	"github.com/Revolyssup/arp/pkg/discovery/manager"
@@ -19,26 +20,38 @@ import (
 )
 
 type Listener struct {
-	config config.ListenerConfig
-	router *httprouter.Router
-	server *http.Server
-	logger *logger.Logger
+	config           config.ListenerConfig
+	router           *httprouter.Router
+	upstreamFactory  *upstream.Factory
+	server           *http.Server
+	logger           *logger.Logger
+	discoveryManager *manager.DiscoveryManager
+	routeSwitcher    RouteSwitcher
 }
 
-func NewListener(cfg config.ListenerConfig, discoveryManager *manager.DiscoveryManager, eventBus *eventbus.EventBus[config.Dynamic], upstreamFactory *upstream.Factory, logger *logger.Logger) *Listener {
-	l := &Listener{
-		config: cfg,
-		router: httprouter.NewRouter(cfg.Name, upstreamFactory, discoveryManager, logger),
-		logger: logger,
-	}
-	var handler http.Handler = l.router
+type RouteSwitcher struct {
+	router atomic.Pointer[httprouter.Router]
+}
+
+func (rs *RouteSwitcher) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	currHandler := rs.router.Load()
+	currHandler.ServeHTTP(w, r)
+}
+
+func setupServer(cfg config.ListenerConfig, l *Listener, router *httprouter.Router, logger *logger.Logger) {
+	l.routeSwitcher.router.Store(router)
+	var handler http.Handler = &l.routeSwitcher
 	if cfg.HTTP2 && cfg.TLS == nil {
-		handler = h2c.NewHandler(l.router, &http2.Server{})
+		handler = h2c.NewHandler(&l.routeSwitcher, &http2.Server{})
 	}
 
-	l.server = &http.Server{
-		Addr:    fmt.Sprintf(":%d", cfg.Port),
-		Handler: handler,
+	if l.server == nil {
+		l.server = &http.Server{
+			Addr:    fmt.Sprintf(":%d", cfg.Port),
+			Handler: handler,
+		}
+	} else {
+		l.server.Handler = handler
 	}
 	if cfg.TLS != nil {
 		cert, err := tls.LoadX509KeyPair(cfg.TLS.CertFile, cfg.TLS.KeyFile)
@@ -51,7 +64,18 @@ func NewListener(cfg config.ListenerConfig, discoveryManager *manager.DiscoveryM
 			NextProtos:   []string{"h2", "http/1.1"},
 		}
 	}
+}
 
+func NewListener(cfg config.ListenerConfig, discoveryManager *manager.DiscoveryManager, eventBus *eventbus.EventBus[config.Dynamic], upstreamFactory *upstream.Factory, logger *logger.Logger) *Listener {
+	router := httprouter.NewRouter(cfg.Name, upstreamFactory, discoveryManager, logger)
+	l := &Listener{
+		config:           cfg,
+		router:           router,
+		logger:           logger,
+		discoveryManager: discoveryManager,
+		upstreamFactory:  upstreamFactory,
+	}
+	setupServer(cfg, l, router, logger)
 	utils.GoWithRecover(func() {
 		for dynCfg := range eventBus.Subscribe(types.RouteEventKey(cfg.Name)) {
 			l.updateRoutes(dynCfg.Routes, dynCfg.Upstreams, dynCfg.Plugins)
@@ -75,7 +99,12 @@ func (l *Listener) Start() error {
 // TODO: Refactor the updation logic from this ugly mess of passing each config type separately.
 func (l *Listener) updateRoutes(routes []config.RouteConfig, upstreams []config.UpstreamConfig, plugins []config.PluginConfig) {
 	l.logger.Infof("Updating routes for listener %s", l.config.Name)
-	l.router.UpdateRoutes(routes, upstreams, plugins)
+	newRouter := httprouter.NewRouter(l.config.Name, l.upstreamFactory, l.discoveryManager, l.logger)
+	if err := newRouter.UpdateRoutes(routes, upstreams, plugins); err != nil {
+		l.logger.Log(logger.LevelError, fmt.Sprintf("failed updating routes: %s", err.Error()))
+		return
+	}
+	l.routeSwitcher.router.Store(newRouter)
 }
 
 func (l *Listener) updateStreamRoutes(streamRoutes []config.StreamRouteConfig, upstreams []config.UpstreamConfig, plugins []config.PluginConfig) {
